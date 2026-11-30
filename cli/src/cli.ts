@@ -292,7 +292,7 @@ program
         }
         console.log('');
         console.log(chalk.dim('Add tools to your agent config: "tools": ["web_search", "grammar_check"]'));
-        console.log(chalk.dim('Note: web_search requires SERPER_API_KEY environment variable (serper.dev)'));
+        console.log(chalk.dim('Note: web_search uses SERPER_API_KEY by default, or KEENABLE_API_KEY when Serper is unset'));
         console.log('');
     });
 

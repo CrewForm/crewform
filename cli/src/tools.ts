@@ -175,9 +175,60 @@ async function executeToolCall(
 
 // ─── Built-in Tool Implementations ───────────────────────────────────────────
 
-async function executeWebSearch(query: string, serperApiKey?: string): Promise<string> {
+function envFlag(name: string): boolean {
+    return ['1', 'true', 'yes', 'on'].includes((process.env[name] ?? '').trim().toLowerCase());
+}
+
+function chosenSearchProvider(serperApiKey?: string): 'serper' | 'keenable' | '' {
+    const explicit = (process.env.WEB_SEARCH_PROVIDER ?? process.env.SEARCH_PROVIDER ?? '').trim().toLowerCase();
+    if (explicit === 'keenable' || explicit === 'serper') return explicit;
+    if (serperApiKey) return 'serper';
+    if ((process.env.KEENABLE_API_KEY ?? '').trim() || envFlag('KEENABLE_KEYLESS')) return 'keenable';
+    return '';
+}
+
+async function executeKeenableSearch(query: string): Promise<string> {
+    const key = (process.env.KEENABLE_API_KEY ?? '').trim();
+    const keyless = !key && envFlag('KEENABLE_KEYLESS');
+    if (!key && !keyless) {
+        return 'Error: WEB_SEARCH_PROVIDER=keenable requires KEENABLE_API_KEY, or KEENABLE_KEYLESS=1 for the public tier.';
+    }
+
+    const response = await fetch(
+        key ? 'https://api.keenable.ai/v1/search' : 'https://api.keenable.ai/v1/search/public',
+        {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(key ? { 'X-API-Key': key } : { 'X-Keenable-Title': 'crewform-cli' }),
+            },
+            body: JSON.stringify({ query, max_results: 10 }),
+            signal: AbortSignal.timeout(15000),
+        },
+    );
+
+    if (!response.ok) {
+        return `Search failed: HTTP ${response.status} ${response.statusText}`;
+    }
+
+    const data = await response.json() as { results?: { title?: string; url?: string; snippet?: string }[] };
+    const results = data.results ?? [];
+    if (results.length === 0) {
+        return `No search results found for: "${query}"`;
+    }
+
+    const parts = results.slice(0, 10).map((r, i) =>
+        `${i + 1}. **${r.title ?? ''}**\n   ${r.snippet ?? ''}\n   URL: ${r.url ?? ''}`);
+    return `Search results for "${query}":\n\n${parts.join('\n\n')}`;
+}
+
+export async function executeWebSearch(query: string, serperApiKey?: string): Promise<string> {
+    const provider = chosenSearchProvider(serperApiKey);
+    if (provider === 'keenable') {
+        return executeKeenableSearch(query);
+    }
     if (!serperApiKey) {
-        return 'Error: Web search requires a SERPER_API_KEY environment variable. Get one at serper.dev';
+        return 'Error: Web search requires a SERPER_API_KEY (serper.dev) or a KEENABLE_API_KEY (docs.keenable.ai).';
     }
 
     const response = await fetch('https://google.serper.dev/search', {
