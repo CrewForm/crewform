@@ -172,7 +172,7 @@ The CLI supports **16 LLM providers** out of the box:
 
 | Tool | Description | Requires |
 |------|-------------|----------|
-| `web_search` | Search the web via Serper | `SERPER_API_KEY` |
+| `web_search` | Search the web via Serper (default) or Keenable | `SERPER_API_KEY`, or `KEENABLE_API_KEY` |
 | `http_request` | Make HTTP requests | — |
 | `read_file` | Read file from URL | — |
 | `grammar_check` | Check grammar/spelling | — |

@@ -72,6 +72,7 @@ export const API_KEY_ENV_MAP: Record<string, string[]> = {
     perplexity: ['PERPLEXITY_API_KEY'],
     ollama: ['OLLAMA_API_KEY'], // Usually not needed
     serper: ['SERPER_API_KEY'],
+    keenable: ['KEENABLE_API_KEY'],
 };
 
 /**
