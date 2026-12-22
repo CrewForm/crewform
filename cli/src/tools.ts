@@ -208,7 +208,7 @@ async function executeKeenableSearch(query: string): Promise<string> {
     );
 
     if (!response.ok) {
-        return `Search failed: HTTP ${response.status} ${response.statusText}`;
+        return `Error: Search failed: HTTP ${response.status} ${response.statusText}`;
     }
 
     const data = await response.json() as { results?: { title?: string; url?: string; snippet?: string }[] };
@@ -242,7 +242,7 @@ export async function executeWebSearch(query: string, serperApiKey?: string): Pr
     });
 
     if (!response.ok) {
-        return `Search failed: HTTP ${response.status} ${response.statusText}`;
+        return `Error: Search failed: HTTP ${response.status} ${response.statusText}`;
     }
 
     interface SerperResult { title: string; link: string; snippet: string; }
@@ -388,6 +388,7 @@ export async function executeWithToolLoop(
     mcpServers?: McpServerConfig[],
 ): Promise<ToolUseResult> {
     const tools = getToolDefinitions(toolNames, mcpToolDefs);
+    const enabledTools = new Set([...toolNames, ...tools.map(t => t.function.name)]);
     const messages: ToolUseMessage[] = [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
@@ -435,7 +436,10 @@ export async function executeWithToolLoop(
             if (onToolCall) onToolCall(toolCall.function.name, parsedArgs);
 
             const callStart = Date.now();
-            const result = await executeToolCall(toolCall, serperApiKey, mcpServers);
+            // A model can request any tool name, so only dispatch tools enabled for this run.
+            const result = enabledTools.has(toolCall.function.name)
+                ? await executeToolCall(toolCall, serperApiKey, mcpServers)
+                : `Error: Tool "${toolCall.function.name}" is not enabled for this agent.`;
             const durationMs = Date.now() - callStart;
 
             toolCallLogs.push({
