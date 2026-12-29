@@ -172,10 +172,32 @@ The CLI supports **16 LLM providers** out of the box:
 
 | Tool | Description | Requires |
 |------|-------------|----------|
-| `web_search` | Search the web via Serper (default) or Keenable | `SERPER_API_KEY`, or `KEENABLE_API_KEY` |
+| `web_search` | Search the web via Serper (default) or Keenable | `SERPER_API_KEY`, or `WEB_SEARCH_PROVIDER=keenable` with `KEENABLE_API_KEY` or `KEENABLE_KEYLESS=1` |
 | `http_request` | Make HTTP requests | — |
 | `read_file` | Read file from URL | — |
 | `grammar_check` | Check grammar/spelling | — |
+
+### Web search configuration and privacy
+
+By default, `web_search` uses **Serper** when `SERPER_API_KEY` is set. To use **Keenable**, set `WEB_SEARCH_PROVIDER=keenable` and either `KEENABLE_API_KEY` or `KEENABLE_KEYLESS=1` for the public tier. If both Serper and Keenable credentials are present, Serper remains the default until you set `WEB_SEARCH_PROVIDER=keenable`.
+
+**Keyed Keenable example:**
+
+```bash
+export WEB_SEARCH_PROVIDER=keenable
+export KEENABLE_API_KEY=your-key
+```
+
+**Keyless Keenable example:**
+
+```bash
+export WEB_SEARCH_PROVIDER=keenable
+export KEENABLE_KEYLESS=1
+```
+
+**Privacy:** Keenable's [data and privacy policy](https://docs.keenable.ai/data-privacy) states that search queries and results are logged by default for both keyed and keyless traffic. [Security documentation](https://docs.keenable.ai/security) lists request metadata (including IP address and user agent), does not specify a fixed retention period for those request logs, and notes that content you send may be used to improve and train products under the standard Terms of Service. Enterprise **zero data retention** is a separate arrangement and does not apply to public keyless `/public` requests.
+
+Do not put credentials, personal information, or confidential customer data in search queries. For agents that must not send prompts to a web search provider, omit `web_search` from the agent's `"tools"` list (or use an agent without that tool enabled).
 
 ## MCP Server Support
 
