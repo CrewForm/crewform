@@ -3,11 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { executeAgent } from '../dist/executor.js';
 import { executeWebSearch, executeWithToolLoop } from '../dist/tools.js';
-import {
-    SEARCH_RESULT_MAX_CHARS,
-    SYNTHETIC_PII_MARKER,
-    SYNTHETIC_SECRET_MARKER,
-} from '../dist/webSearch.js';
+import { SEARCH_RESULT_MAX_CHARS } from '../dist/webSearch.js';
+
+const SYNTHETIC_SECRET_MARKER = 'fixtureDummyToken123';
+const SYNTHETIC_PII_MARKER = 'person@example.com';
 
 function isolateEnv(fn) {
     const names = ['SERPER_API_KEY', 'KEENABLE_API_KEY', 'KEENABLE_KEYLESS', 'WEB_SEARCH_PROVIDER', 'SEARCH_PROVIDER'];
@@ -185,7 +184,7 @@ test('blocked secret query makes zero requests and does not echo the query', asy
     await isolateEnv(async () => {
         process.env.WEB_SEARCH_PROVIDER = 'keenable';
         process.env.KEENABLE_API_KEY = 'keenable-key';
-        const leaked = `find docs ${SYNTHETIC_SECRET_MARKER}`;
+        const leaked = `find docs token=${SYNTHETIC_SECRET_MARKER}`;
         let requests = 0;
         const seenBodies = [];
         await withFetch(async (_url, options) => {
@@ -206,7 +205,7 @@ test('tool loop redacts web_search in logs and CLI callback', async () => {
     await isolateEnv(async () => {
         process.env.WEB_SEARCH_PROVIDER = 'keenable';
         process.env.KEENABLE_API_KEY = 'keenable-key';
-        const secretQuery = `weather ${SYNTHETIC_SECRET_MARKER}`;
+        const secretQuery = `weather token=${SYNTHETIC_SECRET_MARKER}`;
         const callbackArgs = [];
         let turn = 0;
         const result = await withFetch(async () => ({
@@ -392,3 +391,237 @@ test('PII marker blocks outbound search body', async () => {
         assert.doesNotMatch(result, new RegExp(SYNTHETIC_PII_MARKER));
     });
 });
+const providers = [
+    ['serper', {}, 'serper-key', 'https://google.serper.dev/search', { organic: [] }],
+    ['keenable', { WEB_SEARCH_PROVIDER: 'keenable', KEENABLE_API_KEY: 'keenable-key' }, 'serper-key', 'https://api.keenable.ai/v1/search', { results: [] }],
+];
+
+
+async function runCapturedLoop(argumentsText, mockFetch, serperKey, env) {
+    Object.assign(process.env, env);
+    const callbacks = [];
+    const output = [];
+    const modelMessages = [];
+    let turn = 0;
+    const streams = [process.stdout, process.stderr];
+    const writes = streams.map((stream) => stream.write);
+    const consoleMethods = ['log', 'error', 'warn', 'info', 'debug'];
+    const consoles = consoleMethods.map((name) => console[name]);
+    let result;
+    let failure;
+    try {
+        streams.forEach((stream, i) => {
+            stream.write = function (chunk, ...rest) {
+                output.push(String(chunk));
+                return writes[i].call(stream, chunk, ...rest);
+            };
+        });
+        consoleMethods.forEach((name) => {
+            console[name] = (...args) => output.push(args.map(String).join(' '));
+        });
+        try {
+            result = await withFetch(mockFetch, () => executeWithToolLoop(async (messages) => {
+                turn++;
+                if (turn === 1) {
+                    return {
+                        message: {
+                            role: 'assistant',
+                            content: null,
+                            tool_calls: [{ id: 'call-1', function: { name: 'web_search', arguments: argumentsText } }],
+                        },
+                        usage: { promptTokens: 0, completionTokens: 0 },
+                    };
+                }
+                modelMessages.push(...messages.filter((m) => m.role === 'tool').map((m) => ({ ...m })));
+                return { message: { role: 'assistant', content: 'continued' }, usage: { promptTokens: 0, completionTokens: 0 } };
+            }, 'system', 'user', ['web_search'], serperKey, (name, args) => callbacks.push({ name, args })));
+        } catch (err) {
+            failure = err;
+        }
+    } finally {
+        streams.forEach((stream, i) => { stream.write = writes[i]; });
+        consoleMethods.forEach((name, i) => { console[name] = consoles[i]; });
+    }
+    if (failure) throw failure;
+    assert.equal(turn, 2, 'the next model turn should run');
+    assert.equal(result.result, 'continued');
+    assert.equal(result.toolCallLogs.length, 1);
+    return { result, toolMessage: modelMessages[0]?.content ?? '', callbacks, output };
+}
+
+for (const sequence of [['serper', 'serper'], ['keenable', 'keenable'], ['serper', 'keenable'], ['keenable', 'serper']]) {
+    test('each search request gets a fresh timeout: ' + sequence.join(' then '), async () => {
+        await isolateEnv(async ( ) => {
+            const originalTimeout = AbortSignal.timeout;
+            const controllers = [];
+            const durations = [];
+            AbortSignal.timeout = (ms) => {
+                durations.push(ms);
+                const controller = new AbortController();
+                controllers.push(controller);
+                return controller.signal;
+            };
+            try {
+                const signals = [];
+                await withFetch(async (url, options) => {
+                    const index = signals.length;
+                    signals.push(options.signal);
+                    assert.equal(options.redirect, 'error');
+                    assert.equal(url, sequence[index] === 'serper' ? 'https://google.serper.dev/search' : 'https://api.keenable.ai/v1/search');
+                    options.signal.throwIfAborted();
+                    if (index === 0) {
+                        controllers[0].abort(new Error('expired'));
+                        throw controllers[0].signal.reason;
+                    }
+                    return new Response(JSON.stringify(sequence[index] === 'serper' ? { organic: [] } : { results: [] }), { status: 200 });
+                }, async () => {
+                    for (const [index, provider] of sequence.entries()) {
+                        process.env.WEB_SEARCH_PROVIDER = provider;
+                        process.env.KEENABLE_API_KEY = 'keenable-key';
+                        const result = await executeWebSearch('rust release', 'serper-key');
+                        if (index === 0) assert.equal(result, 'Error: Search request failed.');
+                        else assert.match(result, /No search results found/);
+                    }
+                });
+                assert.deepEqual(durations, [15000, 15000]);
+                assert.equal(signals.length, 2);
+                assert.notEqual(signals[0], signals[1]);
+                assert.equal(signals[0].aborted, true);
+                assert.equal(signals[1].aborted, false);
+            } finally {
+                AbortSignal.timeout = originalTimeout;
+            }
+        });
+    });
+}
+
+for (const generic of ['keenable', 'unrelated-provider']) {
+    test('generic SEARCH_PROVIDER=' + generic + ' does not affect provider selection', async () => {
+        await isolateEnv(async () => {
+            process.env.SEARCH_PROVIDER = generic;
+            process.env.KEENABLE_API_KEY = 'keenable-key';
+            const urls = [];
+            await withFetch(async (url) => {
+                urls.push(url);
+                return new Response(JSON.stringify(url.includes('serper') ? { organic: [] } : { results: [] }));
+            }, async () => {
+                assert.match(await executeWebSearch('rust release', 'serper-key'), /source="serper"/);
+                assert.deepEqual(urls, ['https://google.serper.dev/search']);
+
+                assert.match(await executeWebSearch('rust release'), /^Error:/);
+                assert.equal(urls.length, 1);
+
+                process.env.WEB_SEARCH_PROVIDER = 'keenable';
+                assert.match(await executeWebSearch('rust release', 'serper-key'), /source="keenable"/);
+                delete process.env.KEENABLE_API_KEY;
+                process.env.KEENABLE_KEYLESS = '1';
+                assert.match(await executeWebSearch('rust release', 'serper-key'), /source="keenable"/);
+                assert.deepEqual(urls, [
+                    'https://google.serper.dev/search',
+                    'https://api.keenable.ai/v1/search',
+                    'https://api.keenable.ai/v1/search/public',
+                ]);
+            });
+        });
+    });
+}
+
+for (const [provider, env, serperKey, expectedUrl, emptyResult] of providers) {
+    const marker = 'privateResponseFixture';
+    const field = provider === 'serper' ? 'organic' : 'results';
+    const failures = [
+        ['invalid JSON', () => new Response(marker + ' {invalid')],
+        ['empty 204', () => new Response(null, { status: 204 })],
+        ['body read failure', () => ({ ok: true, json: async () => { throw new Error(marker); } })],
+        ['null body', () => Response.json(null)],
+        ['array body', () => Response.json([marker])],
+        ['null result', () => Response.json({ [field]: [null] })],
+        ['non-array results', () => Response.json({ [field]: marker })],
+        ['non-string field', () => Response.json({ [field]: [{ title: { value: marker } }] })],
+        ['unexpected object', () => Response.json({ unexpected: marker })],
+    ];
+    if (provider === 'serper') {
+        failures.push(['invalid answer box', () => Response.json({ organic: [], answerBox: marker })]);
+        failures.push(['invalid knowledge graph', () => Response.json({ organic: [], knowledgeGraph: { description: [marker] } })]);
+    }
+
+    for (const [name, makeResponse] of failures) {
+        test(provider + ' contains search failure: ' + name, async () => {
+            await isolateEnv(async () => {
+                const got = await runCapturedLoop(JSON.stringify({ query: 'rust release' }), async () => makeResponse(), serperKey, env);
+                assert.equal(got.toolMessage, 'Error: Search provider returned an invalid response.');
+                assert.equal(got.result.toolCallLogs[0].success, false);
+                assert.equal(got.result.toolCallLogs[0].result, 'failed');
+                assert.equal(JSON.stringify(got).includes(marker), false);
+            });
+        });
+    }
+
+    for (const args of ['null', '[]', '"text"', '42', '{bad ' + marker]) {
+        test(provider + ' rejects invalid search arguments: ' + args, async () => {
+            await isolateEnv(async () => {
+                let requests = 0;
+                const got = await runCapturedLoop(args, async () => { requests++; return Response.json(emptyResult); }, serperKey, env);
+                assert.equal(requests, 0);
+                assert.match(got.toolMessage, /^Error: Web search (arguments must be a JSON object|query was rejected).?$/);
+                assert.equal(got.result.toolCallLogs[0].success, false);
+                assert.deepEqual(got.callbacks, []);
+                assert.equal(JSON.stringify(got).includes(marker), false);
+            });
+        });
+    }
+
+    test(provider + ' treats an empty result list as success', async () => {
+        await isolateEnv(async () => {
+            const got = await runCapturedLoop(JSON.stringify({ query: 'rust release' }), async () => Response.json(emptyResult), serperKey, env);
+            assert.equal(got.result.toolCallLogs[0].success, true);
+            assert.match(got.toolMessage, /No search results found/);
+        });
+    });
+
+    const blocked = [
+        ['token=fixtureDummyToken123', 'fixtureDummyToken123', /credentials or secrets/],
+        ['password: dummyPassword', 'dummyPassword', /credentials or secrets/],
+        ['Bearer abcdefghijklmnop', 'abcdefghijklmnop', /credentials or secrets/],
+        ['AKIA' + 'ABCDEFGHIJKLMNOP', 'AKIA' + 'ABCDEFGHIJKLMNOP', /credentials or secrets/],
+        ['sk-' + 'a'.repeat(24), 'sk-' + 'a'.repeat(24), /credentials or secrets/],
+        ['person@example.com', 'person@example.com', /personal identifiers/],
+        ['123-45-6789', '123-45-6789', /personal identifiers/],
+    ];
+    for (const [queryPart, sensitive, expected] of blocked) {
+        test(provider + ' filters sensitive query: ' + queryPart, async () => {
+            await isolateEnv(async () => {
+                let requests = 0;
+                const query = 'look up ' + queryPart;
+                const mock = async () => { requests++; return Response.json(emptyResult); };
+                Object.assign(process.env, env);
+                const direct = await withFetch(mock, () => executeWebSearch(query, serperKey));
+                const got = await runCapturedLoop(JSON.stringify({ query }), mock, serperKey, env);
+                assert.equal(requests, 0);
+                assert.match(direct, expected);
+                assert.equal(got.toolMessage, direct);
+                assert.deepEqual(got.callbacks, []);
+                assert.equal(got.result.toolCallLogs[0].success, false);
+                assert.equal(JSON.stringify([direct, got]).includes(sensitive), false);
+            });
+        });
+    }
+
+    test(provider + ' sends a benign query to the selected provider', async () => {
+        await isolateEnv(async () => {
+            const calls = [];
+            const query = 'how to reset a password for a Rust application';
+            const got = await runCapturedLoop(JSON.stringify({ query }), async (url, options) => {
+                calls.push({ url, body: JSON.parse(options.body) });
+                return Response.json(emptyResult);
+            }, serperKey, env);
+            assert.equal(calls.length, 1);
+            assert.equal(calls[0].url, expectedUrl);
+            assert.equal(calls[0].body.query ?? calls[0].body.q, query);
+            assert.equal(got.result.toolCallLogs[0].success, true);
+            assert.equal(got.callbacks.length, 1);
+            assert.equal(JSON.stringify(got.callbacks).includes(query), false);
+            assert.equal(JSON.stringify(got.result.toolCallLogs).includes(query), false);
+        });
+    });
+}

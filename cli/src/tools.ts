@@ -13,7 +13,9 @@ import {
     envFlag,
     redactWebSearchCallbackArgs,
     resolveSearchProvider,
-    SEARCH_FETCH_INIT,
+    isRecord,
+    readSearchResponse,
+    searchFetchInit,
     summarizeWebSearchLogResult,
     validateWebSearchQuery,
 } from './webSearch.js';
@@ -141,7 +143,12 @@ async function executeToolCall(
     try {
         args = JSON.parse(argsStr) as Record<string, unknown>;
     } catch {
+        if (name === 'web_search') return 'Error: Web search arguments must be a JSON object.';
         return `Error: Invalid JSON arguments: ${argsStr}`;
+    }
+
+    if (name === 'web_search' && !isRecord(args)) {
+        return 'Error: Web search arguments must be a JSON object.';
     }
 
     try {
@@ -202,7 +209,7 @@ async function executeKeenableSearch(query: string): Promise<string> {
                     ...(key ? { 'X-API-Key': key } : { 'X-Keenable-Title': 'crewform-cli' }),
                 },
                 body: JSON.stringify({ query, max_results: 10 }),
-                ...SEARCH_FETCH_INIT,
+                ...searchFetchInit(),
             },
         );
     } catch {
@@ -213,8 +220,9 @@ async function executeKeenableSearch(query: string): Promise<string> {
         return 'Error: Search request failed.';
     }
 
-    const data = await response.json() as { results?: { title?: string; url?: string; snippet?: string }[] };
-    const results = data.results ?? [];
+    const parsed = await readSearchResponse(response, 'keenable');
+    if (!parsed.ok) return parsed.error;
+    const results = parsed.data.results as { title?: string; url?: string; snippet?: string }[];
     if (results.length === 0) {
         return boundUntrustedSearchBody('keenable', 'No search results found.');
     }
@@ -234,7 +242,7 @@ async function executeSerperSearch(query: string, serperApiKey: string): Promise
                 'Content-Type': 'application/json',
             },
             body: JSON.stringify({ q: query, num: 10 }),
-            ...SEARCH_FETCH_INIT,
+            ...searchFetchInit(),
         });
     } catch {
         return 'Error: Search request failed.';
@@ -251,7 +259,9 @@ async function executeSerperSearch(query: string, serperApiKey: string): Promise
         knowledgeGraph?: { title?: string; description?: string };
     }
 
-    const data = await response.json() as SerperResponse;
+    const parsed = await readSearchResponse(response, 'serper');
+    if (!parsed.ok) return parsed.error;
+    const data = parsed.data as SerperResponse;
     const parts: string[] = [];
 
     if (data.answerBox?.answer) {
@@ -278,6 +288,14 @@ async function executeSerperSearch(query: string, serperApiKey: string): Promise
 }
 
 export async function executeWebSearch(queryInput: unknown, serperApiKey?: string): Promise<string> {
+    try {
+        return await runWebSearch(queryInput, serperApiKey);
+    } catch {
+        return 'Error: Search request failed.';
+    }
+}
+
+async function runWebSearch(queryInput: unknown, serperApiKey?: string): Promise<string> {
     const validated = validateWebSearchQuery(queryInput);
     if (!validated.ok) {
         return validated.error;
@@ -488,12 +506,16 @@ export async function executeWithToolLoop(
             if (!enabledTools.has(toolName)) {
                 result = `Error: Tool "${toolName}" is not enabled for this agent.`;
             } else if (toolName === 'web_search') {
-                const validated = validateWebSearchQuery(parsedArgs.query);
-                if (!validated.ok) {
-                    result = validated.error;
+                if (!isRecord(parsedArgs)) {
+                    result = 'Error: Web search arguments must be a JSON object.';
                 } else {
-                    if (onToolCall) onToolCall(toolName, redactWebSearchCallbackArgs());
-                    result = await executeWebSearch(validated.query, serperApiKey);
+                    const validated = validateWebSearchQuery(parsedArgs.query);
+                    if (!validated.ok) {
+                        result = validated.error;
+                    } else {
+                        if (onToolCall) onToolCall(toolName, redactWebSearchCallbackArgs());
+                        result = await executeWebSearch(validated.query, serperApiKey);
+                    }
                 }
             } else {
                 if (onToolCall) onToolCall(toolName, parsedArgs);

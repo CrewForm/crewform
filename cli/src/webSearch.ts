@@ -6,10 +6,6 @@
 export const SEARCH_QUERY_MAX_LENGTH = 500;
 export const SEARCH_RESULT_MAX_CHARS = 12_000;
 
-/** Synthetic markers used in tests to verify outbound filtering. */
-export const SYNTHETIC_SECRET_MARKER = 'SYNTHETIC_SECRET_MARKER';
-export const SYNTHETIC_PII_MARKER = 'SYNTHETIC_PII_MARKER';
-
 export type SearchProvider = 'serper' | 'keenable';
 
 export function envFlag(name: string): boolean {
@@ -17,7 +13,7 @@ export function envFlag(name: string): boolean {
 }
 
 export function resolveSearchProvider(serperApiKey?: string): { provider: SearchProvider } | { error: string } {
-    const explicit = (process.env.WEB_SEARCH_PROVIDER ?? process.env.SEARCH_PROVIDER ?? '').trim().toLowerCase();
+    const explicit = (process.env.WEB_SEARCH_PROVIDER ?? '').trim().toLowerCase();
 
     if (explicit && explicit !== 'serper' && explicit !== 'keenable') {
         return {
@@ -73,9 +69,6 @@ function queryRejectionMessage(kind: 'secret' | 'pii' | 'invalid' | 'length'): s
 }
 
 function detectBlockedSearchContent(query: string): 'secret' | 'pii' | null {
-    if (query.includes(SYNTHETIC_SECRET_MARKER)) return 'secret';
-    if (query.includes(SYNTHETIC_PII_MARKER)) return 'pii';
-
     if (/\bBearer\s+[A-Za-z0-9._-]{10,}\b/i.test(query)) return 'secret';
     if (/(?:password|passwd|api[_-]?key|secret|token|authorization)\s*[:=]\s*\S+/i.test(query)) {
         return 'secret';
@@ -130,7 +123,46 @@ export function boundUntrustedSearchBody(provider: SearchProvider, body: string)
     ].join('\n');
 }
 
-export const SEARCH_FETCH_INIT: Pick<RequestInit, 'redirect' | 'signal'> = {
-    redirect: 'error',
-    signal: AbortSignal.timeout(15_000),
-};
+export function searchFetchInit(): Pick<RequestInit, 'redirect' | 'signal'> {
+    return {
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
+    };
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validFields(value: unknown, fields: string[]): boolean {
+    return isRecord(value) && fields.every((field) => value[field] == null || typeof value[field] === 'string');
+}
+
+export async function readSearchResponse(response: Response, provider: SearchProvider): Promise<
+    { ok: true; data: Record<string, any> } | { ok: false; error: string }
+> {
+    const invalid = { ok: false as const, error: 'Error: Search provider returned an invalid response.' };
+    try {
+        const data: unknown = await response.json();
+        if (!isRecord(data)) return invalid;
+
+        if (provider === 'keenable') {
+            if (!Array.isArray(data.results)) return invalid;
+            if (!data.results.every((r) => validFields(r, ['title', 'snippet', 'url']))) return invalid;
+        } else {
+            if (data.organic != null) {
+                if (!Array.isArray(data.organic)) return invalid;
+                if (!data.organic.every((r) => validFields(r, ['title', 'snippet', 'link']))) return invalid;
+            }
+            if (data.answerBox != null && !validFields(data.answerBox, ['answer', 'snippet', 'title'])) return invalid;
+            if (data.knowledgeGraph != null && !validFields(data.knowledgeGraph, ['title', 'description'])) return invalid;
+            if (!('organic' in data) && !('answerBox' in data) && !('knowledgeGraph' in data) && !isRecord(data.searchParameters)) {
+                return invalid;
+            }
+            if (data.error != null) return invalid;
+        }
+        return { ok: true, data };
+    } catch {
+        return invalid;
+    }
+}
