@@ -10,7 +10,7 @@ import chalk from 'chalk';
 import { executeAnthropic } from './providers/anthropic.js';
 import { executeOpenAI } from './providers/openai.js';
 import { executeGoogle } from './providers/google.js';
-import { inferProvider, resolveApiKey, normaliseModelName, BASE_URL_MAP, NATIVE_SDK_PROVIDERS } from './providers.js';
+import { inferProvider, resolveApiKey, normaliseModelName, API_KEY_ENV_MAP, BASE_URL_MAP, NATIVE_SDK_PROVIDERS } from './providers.js';
 import { executeWithToolLoop, getToolDefinitions } from './tools.js';
 import type { ToolDefinition } from './tools.js';
 import type { AgentConfig } from './config.js';
@@ -66,6 +66,9 @@ export async function executeAgent(
     // 2. Resolve API key
     const apiKey = options.apiKey ?? resolveApiKey(provider);
     if (!apiKey) {
+        if (!(provider in API_KEY_ENV_MAP)) {
+            throw new Error(`Unsupported model provider "${provider}".`);
+        }
         const envHint = provider === 'openai' ? 'OPENAI_API_KEY'
             : provider === 'anthropic' ? 'ANTHROPIC_API_KEY'
             : provider === 'google' ? 'GOOGLE_API_KEY'

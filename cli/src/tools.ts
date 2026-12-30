@@ -8,6 +8,17 @@ import { safeFetch } from './urlSafety.js';
 
 import type { TokenUsage, ToolCallLog } from './types.js';
 import type { McpServerConfig } from './mcpClient.js';
+import {
+    boundUntrustedSearchBody,
+    envFlag,
+    redactWebSearchCallbackArgs,
+    resolveSearchProvider,
+    isRecord,
+    readSearchResponse,
+    searchFetchInit,
+    summarizeWebSearchLogResult,
+    validateWebSearchQuery,
+} from './webSearch.js';
 
 // ─── Tool Definitions (OpenAI-compatible format) ─────────────────────────────
 
@@ -132,7 +143,12 @@ async function executeToolCall(
     try {
         args = JSON.parse(argsStr) as Record<string, unknown>;
     } catch {
+        if (name === 'web_search') return 'Error: Web search arguments must be a JSON object.';
         return `Error: Invalid JSON arguments: ${argsStr}`;
+    }
+
+    if (name === 'web_search' && !isRecord(args)) {
+        return 'Error: Web search arguments must be a JSON object.';
     }
 
     try {
@@ -148,7 +164,7 @@ async function executeToolCall(
 
         switch (name) {
             case 'web_search':
-                return await executeWebSearch(args.query as string, serperApiKey);
+                return await executeWebSearch(args.query, serperApiKey);
             case 'http_request':
                 return await executeHttpRequest(
                     args.url as string,
@@ -175,23 +191,65 @@ async function executeToolCall(
 
 // ─── Built-in Tool Implementations ───────────────────────────────────────────
 
-async function executeWebSearch(query: string, serperApiKey?: string): Promise<string> {
-    if (!serperApiKey) {
-        return 'Error: Web search requires a SERPER_API_KEY environment variable. Get one at serper.dev';
+async function executeKeenableSearch(query: string): Promise<string> {
+    const key = (process.env.KEENABLE_API_KEY ?? '').trim();
+    const keyless = !key && envFlag('KEENABLE_KEYLESS');
+    if (!key && !keyless) {
+        return 'Error: WEB_SEARCH_PROVIDER=keenable requires KEENABLE_API_KEY, or KEENABLE_KEYLESS=1 for the public tier.';
     }
 
-    const response = await fetch('https://google.serper.dev/search', {
-        method: 'POST',
-        headers: {
-            'X-API-KEY': serperApiKey,
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ q: query, num: 10 }),
-        signal: AbortSignal.timeout(15000),
-    });
+    let response: Response;
+    try {
+        response = await fetch(
+            key ? 'https://api.keenable.ai/v1/search' : 'https://api.keenable.ai/v1/search/public',
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(key ? { 'X-API-Key': key } : { 'X-Keenable-Title': 'crewform-cli' }),
+                },
+                body: JSON.stringify({ query, max_results: 10 }),
+                ...searchFetchInit(),
+            },
+        );
+    } catch {
+        return 'Error: Search request failed.';
+    }
 
     if (!response.ok) {
-        return `Search failed: HTTP ${response.status} ${response.statusText}`;
+        return 'Error: Search request failed.';
+    }
+
+    const parsed = await readSearchResponse(response, 'keenable');
+    if (!parsed.ok) return parsed.error;
+    const results = parsed.data.results as { title?: string; url?: string; snippet?: string }[];
+    if (results.length === 0) {
+        return boundUntrustedSearchBody('keenable', 'No search results found.');
+    }
+
+    const parts = results.slice(0, 10).map((r, i) =>
+        `${i + 1}. **${r.title ?? ''}**\n   ${r.snippet ?? ''}\n   URL: ${r.url ?? ''}`);
+    return boundUntrustedSearchBody('keenable', parts.join('\n\n'));
+}
+
+async function executeSerperSearch(query: string, serperApiKey: string): Promise<string> {
+    let response: Response;
+    try {
+        response = await fetch('https://google.serper.dev/search', {
+            method: 'POST',
+            headers: {
+                'X-API-KEY': serperApiKey,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ q: query, num: 10 }),
+            ...searchFetchInit(),
+        });
+    } catch {
+        return 'Error: Search request failed.';
+    }
+
+    if (!response.ok) {
+        return 'Error: Search request failed.';
     }
 
     interface SerperResult { title: string; link: string; snippet: string; }
@@ -201,7 +259,9 @@ async function executeWebSearch(query: string, serperApiKey?: string): Promise<s
         knowledgeGraph?: { title?: string; description?: string };
     }
 
-    const data = await response.json() as SerperResponse;
+    const parsed = await readSearchResponse(response, 'serper');
+    if (!parsed.ok) return parsed.error;
+    const data = parsed.data as SerperResponse;
     const parts: string[] = [];
 
     if (data.answerBox?.answer) {
@@ -216,7 +276,7 @@ async function executeWebSearch(query: string, serperApiKey?: string): Promise<s
 
     const organic = data.organic ?? [];
     if (organic.length === 0 && parts.length === 0) {
-        return `No search results found for: "${query}"`;
+        return boundUntrustedSearchBody('serper', 'No search results found.');
     }
 
     for (let i = 0; i < Math.min(organic.length, 10); i++) {
@@ -224,7 +284,64 @@ async function executeWebSearch(query: string, serperApiKey?: string): Promise<s
         parts.push(`${i + 1}. **${r.title}**\n   ${r.snippet}\n   URL: ${r.link}`);
     }
 
-    return `Search results for "${query}":\n\n${parts.join('\n\n')}`;
+    return boundUntrustedSearchBody('serper', parts.join('\n\n'));
+}
+
+export async function executeWebSearch(queryInput: unknown, serperApiKey?: string): Promise<string> {
+    try {
+        return await runWebSearch(queryInput, serperApiKey);
+    } catch {
+        return 'Error: Search request failed.';
+    }
+}
+
+async function runWebSearch(queryInput: unknown, serperApiKey?: string): Promise<string> {
+    const validated = validateWebSearchQuery(queryInput);
+    if (!validated.ok) {
+        return validated.error;
+    }
+    const query = validated.query;
+
+    const resolved = resolveSearchProvider(serperApiKey);
+    if ('error' in resolved) {
+        return resolved.error;
+    }
+
+    if (resolved.provider === 'keenable') {
+        return executeKeenableSearch(query);
+    }
+
+    if (!serperApiKey) {
+        return 'Error: WEB_SEARCH_PROVIDER=serper requires SERPER_API_KEY.';
+    }
+
+    return executeSerperSearch(query, serperApiKey);
+}
+
+function buildToolCallLogEntry(
+    toolName: string,
+    parsedArgs: Record<string, unknown>,
+    result: string,
+    durationMs: number,
+): ToolCallLog {
+    const success = !result.startsWith('Error');
+    if (toolName === 'web_search') {
+        return {
+            tool: toolName,
+            arguments: redactWebSearchCallbackArgs(),
+            result: summarizeWebSearchLogResult(success),
+            success,
+            duration_ms: durationMs,
+        };
+    }
+
+    return {
+        tool: toolName,
+        arguments: parsedArgs,
+        result: result.length > 500 ? result.slice(0, 500) + '…' : result,
+        success,
+        duration_ms: durationMs,
+    };
 }
 
 async function executeHttpRequest(url: string, method: string, body?: string): Promise<string> {
@@ -337,6 +454,7 @@ export async function executeWithToolLoop(
     mcpServers?: McpServerConfig[],
 ): Promise<ToolUseResult> {
     const tools = getToolDefinitions(toolNames, mcpToolDefs);
+    const enabledTools = new Set([...toolNames, ...tools.map(t => t.function.name)]);
     const messages: ToolUseMessage[] = [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
@@ -381,19 +499,31 @@ export async function executeWithToolLoop(
             let parsedArgs: Record<string, unknown> = {};
             try { parsedArgs = JSON.parse(toolCall.function.arguments) as Record<string, unknown>; } catch { /* ignore */ }
 
-            if (onToolCall) onToolCall(toolCall.function.name, parsedArgs);
-
+            const toolName = toolCall.function.name;
             const callStart = Date.now();
-            const result = await executeToolCall(toolCall, serperApiKey, mcpServers);
-            const durationMs = Date.now() - callStart;
+            let result: string;
 
-            toolCallLogs.push({
-                tool: toolCall.function.name,
-                arguments: parsedArgs,
-                result: result.length > 500 ? result.slice(0, 500) + '…' : result,
-                success: !result.startsWith('Error'),
-                duration_ms: durationMs,
-            });
+            if (!enabledTools.has(toolName)) {
+                result = `Error: Tool "${toolName}" is not enabled for this agent.`;
+            } else if (toolName === 'web_search') {
+                if (!isRecord(parsedArgs)) {
+                    result = 'Error: Web search arguments must be a JSON object.';
+                } else {
+                    const validated = validateWebSearchQuery(parsedArgs.query);
+                    if (!validated.ok) {
+                        result = validated.error;
+                    } else {
+                        if (onToolCall) onToolCall(toolName, redactWebSearchCallbackArgs());
+                        result = await executeWebSearch(validated.query, serperApiKey);
+                    }
+                }
+            } else {
+                if (onToolCall) onToolCall(toolName, parsedArgs);
+                result = await executeToolCall(toolCall, serperApiKey, mcpServers);
+            }
+
+            const durationMs = Date.now() - callStart;
+            toolCallLogs.push(buildToolCallLogEntry(toolName, parsedArgs, result, durationMs));
 
             messages.push({
                 role: 'tool',
