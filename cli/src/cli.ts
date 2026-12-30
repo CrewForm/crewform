@@ -292,7 +292,7 @@ program
         }
         console.log('');
         console.log(chalk.dim('Add tools to your agent config: "tools": ["web_search", "grammar_check"]'));
-        console.log(chalk.dim('Note: web_search uses SERPER_API_KEY by default; set WEB_SEARCH_PROVIDER=keenable with KEENABLE_API_KEY or KEENABLE_KEYLESS=1 for Keenable'));
+        console.log(chalk.dim('Note: web_search uses SERPER_API_KEY by default; set WEB_SEARCH_PROVIDER=keenable with KEENABLE_API_KEY or KEENABLE_KEYLESS=1 for Keenable, or WEB_SEARCH_PROVIDER=searchapi with SEARCHAPI_API_KEY for SearchApi'));
         console.log('');
     });
 

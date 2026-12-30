@@ -172,14 +172,14 @@ The CLI supports **16 LLM providers** out of the box:
 
 | Tool | Description | Requires |
 |------|-------------|----------|
-| `web_search` | Search the web via Serper (default) or Keenable | `SERPER_API_KEY`, or `WEB_SEARCH_PROVIDER=keenable` with `KEENABLE_API_KEY` or `KEENABLE_KEYLESS=1` |
+| `web_search` | Search the web via Serper (default), Keenable, or SearchApi | `SERPER_API_KEY`, or `WEB_SEARCH_PROVIDER=keenable` with `KEENABLE_API_KEY` or `KEENABLE_KEYLESS=1`, or `WEB_SEARCH_PROVIDER=searchapi` with `SEARCHAPI_API_KEY` |
 | `http_request` | Make HTTP requests | — |
 | `read_file` | Read file from URL | — |
 | `grammar_check` | Check grammar/spelling | — |
 
 ### Web search configuration and privacy
 
-By default, `web_search` uses **Serper** when `SERPER_API_KEY` is set. To use **Keenable**, set `WEB_SEARCH_PROVIDER=keenable` and either `KEENABLE_API_KEY` or `KEENABLE_KEYLESS=1` for the public tier. If both Serper and Keenable credentials are present, Serper remains the default until you set `WEB_SEARCH_PROVIDER=keenable`.
+By default, `web_search` uses **Serper** when `SERPER_API_KEY` is set. To use **Keenable**, set `WEB_SEARCH_PROVIDER=keenable` and either `KEENABLE_API_KEY` or `KEENABLE_KEYLESS=1` for the public tier. If both Serper and Keenable credentials are present, Serper remains the default until you set `WEB_SEARCH_PROVIDER=keenable`. To use **SearchApi** (Google results), set `WEB_SEARCH_PROVIDER=searchapi` and `SEARCHAPI_API_KEY`; the key alone never sends a request.
 
 **Keyed Keenable example:**
 
@@ -195,7 +195,16 @@ export WEB_SEARCH_PROVIDER=keenable
 export KEENABLE_KEYLESS=1
 ```
 
+**SearchApi example:**
+
+```bash
+export WEB_SEARCH_PROVIDER=searchapi
+export SEARCHAPI_API_KEY=your-key
+```
+
 **Privacy:** Keenable's [data and privacy policy](https://docs.keenable.ai/data-privacy) states that search queries and results are logged by default for both keyed and keyless traffic. [Security documentation](https://docs.keenable.ai/security) lists request metadata (including IP address and user agent), does not specify a fixed retention period for those request logs, and notes that content you send may be used to improve and train products under the standard Terms of Service. Enterprise **zero data retention** is a separate arrangement and does not apply to public keyless `/public` requests.
+
+With SearchApi, the search query is sent to `www.searchapi.io` as part of the request URL (the API key is sent in a header). Its [privacy policy](https://www.searchapi.io/legal/privacy) says that search result data (cached HTML and JSON responses) is stored on its servers, and does not give a fixed retention period. Its [`zero_retention` parameter](https://www.searchapi.io/docs/google) is Enterprise only, and the CLI does not send it.
 
 Do not put credentials, personal information, or confidential customer data in search queries. For agents that must not send prompts to a web search provider, omit `web_search` from the agent's `"tools"` list (or use an agent without that tool enabled).
 
