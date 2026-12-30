@@ -6,7 +6,7 @@
 export const SEARCH_QUERY_MAX_LENGTH = 500;
 export const SEARCH_RESULT_MAX_CHARS = 12_000;
 
-export type SearchProvider = 'serper' | 'keenable';
+export type SearchProvider = 'serper' | 'keenable' | 'searchapi';
 
 export function envFlag(name: string): boolean {
     return ['1', 'true', 'yes', 'on'].includes((process.env[name] ?? '').trim().toLowerCase());
@@ -15,14 +15,14 @@ export function envFlag(name: string): boolean {
 export function resolveSearchProvider(serperApiKey?: string): { provider: SearchProvider } | { error: string } {
     const explicit = (process.env.WEB_SEARCH_PROVIDER ?? '').trim().toLowerCase();
 
-    if (explicit && explicit !== 'serper' && explicit !== 'keenable') {
+    if (explicit && explicit !== 'serper' && explicit !== 'keenable' && explicit !== 'searchapi') {
         return {
-            error: 'Error: Unknown WEB_SEARCH_PROVIDER. Set WEB_SEARCH_PROVIDER to "serper" or "keenable".',
+            error: 'Error: Unknown WEB_SEARCH_PROVIDER. Set WEB_SEARCH_PROVIDER to "serper", "keenable", or "searchapi".',
         };
     }
 
-    if (explicit === 'keenable') {
-        return { provider: 'keenable' };
+    if (explicit === 'keenable' || explicit === 'searchapi') {
+        return { provider: explicit };
     }
 
     if (explicit === 'serper') {
@@ -45,9 +45,16 @@ export function resolveSearchProvider(serperApiKey?: string): { provider: Search
         };
     }
 
+    if ((process.env.SEARCHAPI_API_KEY ?? '').trim()) {
+        return {
+            error:
+                'Error: SEARCHAPI_API_KEY is set but web search defaults to Serper. Set WEB_SEARCH_PROVIDER=searchapi to use SearchApi.',
+        };
+    }
+
     return {
         error:
-            'Error: Web search is not configured. Set SERPER_API_KEY (default when present) or WEB_SEARCH_PROVIDER=keenable with KEENABLE_API_KEY or KEENABLE_KEYLESS=1.',
+            'Error: Web search is not configured. Set SERPER_API_KEY (default when present), WEB_SEARCH_PROVIDER=keenable with KEENABLE_API_KEY or KEENABLE_KEYLESS=1, or WEB_SEARCH_PROVIDER=searchapi with SEARCHAPI_API_KEY.',
     };
 }
 
@@ -149,6 +156,16 @@ export async function readSearchResponse(response: Response, provider: SearchPro
         if (provider === 'keenable') {
             if (!Array.isArray(data.results)) return invalid;
             if (!data.results.every((r) => validFields(r, ['title', 'snippet', 'url']))) return invalid;
+        } else if (provider === 'searchapi') {
+            // An empty search is a 200 with this message, or a 200 without organic_results.
+            const noResults = typeof data.error === 'string' && /return(ed)? any results/i.test(data.error);
+            if (data.error != null && !noResults) return invalid;
+            if (data.organic_results != null) {
+                if (!Array.isArray(data.organic_results)) return invalid;
+                if (!data.organic_results.every((r) => validFields(r, ['title', 'snippet', 'link', 'domain']))) return invalid;
+            } else if (!noResults && !isRecord(data.search_metadata)) {
+                return invalid;
+            }
         } else {
             if (data.organic != null) {
                 if (!Array.isArray(data.organic)) return invalid;

@@ -9,7 +9,7 @@ const SYNTHETIC_SECRET_MARKER = 'fixtureDummyToken123';
 const SYNTHETIC_PII_MARKER = 'person@example.com';
 
 function isolateEnv(fn) {
-    const names = ['SERPER_API_KEY', 'KEENABLE_API_KEY', 'KEENABLE_KEYLESS', 'WEB_SEARCH_PROVIDER', 'SEARCH_PROVIDER'];
+    const names = ['SERPER_API_KEY', 'KEENABLE_API_KEY', 'KEENABLE_KEYLESS', 'SEARCHAPI_API_KEY', 'WEB_SEARCH_PROVIDER', 'SEARCH_PROVIDER'];
     const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
     for (const name of names) delete process.env[name];
     return fn().finally(() => {
@@ -254,6 +254,20 @@ test('KEENABLE_API_KEY is never used as a model credential', async () => {
     });
 });
 
+test('SEARCHAPI_API_KEY is never used as a model credential', async () => {
+    await isolateEnv(async () => {
+        process.env.SEARCHAPI_API_KEY = 'searchapi-key';
+        let requests = 0;
+        await withFetch(async () => { requests++; throw new Error('unexpected request'); }, async () => {
+            await assert.rejects(
+                executeAgent({ name: 'a', model: 'some-model', provider: 'searchapi', system_prompt: '', tools: [] }, { prompt: 'hi' }),
+                /Unsupported model provider "searchapi"/,
+            );
+        });
+        assert.equal(requests, 0);
+    });
+});
+
 function runSearchLoop(toolNames, query = 'rust', serperKey) {
     let turn = 0;
     return executeWithToolLoop(async (messages) => {
@@ -394,6 +408,7 @@ test('PII marker blocks outbound search body', async () => {
 const providers = [
     ['serper', {}, 'serper-key', 'https://google.serper.dev/search', { organic: [] }],
     ['keenable', { WEB_SEARCH_PROVIDER: 'keenable', KEENABLE_API_KEY: 'keenable-key' }, 'serper-key', 'https://api.keenable.ai/v1/search', { results: [] }],
+    ['searchapi', { WEB_SEARCH_PROVIDER: 'searchapi', SEARCHAPI_API_KEY: 'searchapi-key' }, 'serper-key', 'https://www.searchapi.io/api/v1/search', { search_metadata: { status: 'Success' }, organic_results: [] }],
 ];
 
 
@@ -449,7 +464,7 @@ async function runCapturedLoop(argumentsText, mockFetch, serperKey, env) {
     return { result, toolMessage: modelMessages[0]?.content ?? '', callbacks, output };
 }
 
-for (const sequence of [['serper', 'serper'], ['keenable', 'keenable'], ['serper', 'keenable'], ['keenable', 'serper']]) {
+for (const sequence of [['serper', 'serper'], ['keenable', 'keenable'], ['serper', 'keenable'], ['keenable', 'serper'], ['searchapi', 'searchapi']]) {
     test('each search request gets a fresh timeout: ' + sequence.join(' then '), async () => {
         await isolateEnv(async ( ) => {
             const originalTimeout = AbortSignal.timeout;
@@ -467,17 +482,18 @@ for (const sequence of [['serper', 'serper'], ['keenable', 'keenable'], ['serper
                     const index = signals.length;
                     signals.push(options.signal);
                     assert.equal(options.redirect, 'error');
-                    assert.equal(url, sequence[index] === 'serper' ? 'https://google.serper.dev/search' : 'https://api.keenable.ai/v1/search');
+                    assert.equal(url.split('?')[0], providers.find(([name]) => name === sequence[index])[3]);
                     options.signal.throwIfAborted();
                     if (index === 0) {
                         controllers[0].abort(new Error('expired'));
                         throw controllers[0].signal.reason;
                     }
-                    return new Response(JSON.stringify(sequence[index] === 'serper' ? { organic: [] } : { results: [] }), { status: 200 });
+                    return new Response(JSON.stringify(providers.find(([name]) => name === sequence[index])[4]), { status: 200 });
                 }, async () => {
                     for (const [index, provider] of sequence.entries()) {
                         process.env.WEB_SEARCH_PROVIDER = provider;
                         process.env.KEENABLE_API_KEY = 'keenable-key';
+                        process.env.SEARCHAPI_API_KEY = 'searchapi-key';
                         const result = await executeWebSearch('rust release', 'serper-key');
                         if (index === 0) assert.equal(result, 'Error: Search request failed.');
                         else assert.match(result, /No search results found/);
@@ -528,7 +544,7 @@ for (const generic of ['keenable', 'unrelated-provider']) {
 
 for (const [provider, env, serperKey, expectedUrl, emptyResult] of providers) {
     const marker = 'privateResponseFixture';
-    const field = provider === 'serper' ? 'organic' : 'results';
+    const field = { serper: 'organic', keenable: 'results', searchapi: 'organic_results' }[provider];
     const failures = [
         ['invalid JSON', () => new Response(marker + ' {invalid')],
         ['empty 204', () => new Response(null, { status: 204 })],
@@ -540,6 +556,9 @@ for (const [provider, env, serperKey, expectedUrl, emptyResult] of providers) {
         ['non-string field', () => Response.json({ [field]: [{ title: { value: marker } }] })],
         ['unexpected object', () => Response.json({ unexpected: marker })],
     ];
+    if (provider === 'searchapi') {
+        failures.push(['error in a 200', () => Response.json({ search_metadata: {}, error: marker })]);
+    }
     if (provider === 'serper') {
         failures.push(['invalid answer box', () => Response.json({ organic: [], answerBox: marker })]);
         failures.push(['invalid knowledge graph', () => Response.json({ organic: [], knowledgeGraph: { description: [marker] } })]);
@@ -612,7 +631,8 @@ for (const [provider, env, serperKey, expectedUrl, emptyResult] of providers) {
             const calls = [];
             const query = 'how to reset a password for a Rust application';
             const got = await runCapturedLoop(JSON.stringify({ query }), async (url, options) => {
-                calls.push({ url, body: JSON.parse(options.body) });
+                const { origin, pathname, searchParams } = new URL(url);
+                calls.push({ url: origin + pathname, body: options.body ? JSON.parse(options.body) : Object.fromEntries(searchParams) });
                 return Response.json(emptyResult);
             }, serperKey, env);
             assert.equal(calls.length, 1);
@@ -625,3 +645,91 @@ for (const [provider, env, serperKey, expectedUrl, emptyResult] of providers) {
         });
     });
 }
+
+test('SEARCHAPI_API_KEY alone does not send a request or replace Serper', async () => {
+    await isolateEnv(async () => {
+        process.env.SEARCHAPI_API_KEY = 'searchapi-key';
+        const urls = [];
+        await withFetch(async (url) => {
+            urls.push(url);
+            return Response.json({ organic: [] });
+        }, async () => {
+            assert.match(await executeWebSearch('rust news'), /WEB_SEARCH_PROVIDER=searchapi/);
+            assert.deepEqual(urls, []);
+            assert.match(await executeWebSearch('rust news', 'serper-key'), /source="serper"/);
+            assert.deepEqual(urls, ['https://google.serper.dev/search']);
+        });
+    });
+});
+
+test('WEB_SEARCH_PROVIDER=searchapi without its key makes no outbound request', async () => {
+    await isolateEnv(async () => {
+        process.env.WEB_SEARCH_PROVIDER = 'searchapi';
+        let requests = 0;
+        await withFetch(async () => { requests++; }, async () => {
+            const result = await executeWebSearch('rust news', 'serper-key');
+            assert.equal(result, 'Error: WEB_SEARCH_PROVIDER=searchapi requires SEARCHAPI_API_KEY.');
+            assert.equal(requests, 0);
+        });
+    });
+});
+
+test('SearchApi gets the key only in the header and returns text fields without inline images', async () => {
+    await isolateEnv(async () => {
+        process.env.WEB_SEARCH_PROVIDER = 'searchapi';
+        process.env.SEARCHAPI_API_KEY = 'searchapi-key';
+        const image = 'data:image/png;base64,iVBORw0KGgo=';
+        const calls = [];
+        await withFetch(async (url, options) => {
+            calls.push({ url, options });
+            return Response.json({
+                knowledge_graph: { image },
+                organic_results: [
+                    { title: 'No link', snippet: 'Skipped' },
+                    { title: 'Rust', link: 'https://www.rust-lang.org/', snippet: 'A language', domain: 'www.rust-lang.org', favicon: image, sitelinks: { inline: [{ image }] } },
+                    { title: 'Release notes', link: 'https://www.google.com/goto?url=abc', snippet: 'Notes', domain: 'example.com', thumbnail: image },
+                ],
+            });
+        }, async () => {
+            const result = await executeWebSearch('rust release', 'serper-key');
+            assert.equal(calls.length, 1);
+            assert.equal(calls[0].url, 'https://www.searchapi.io/api/v1/search?engine=google&q=rust+release');
+            assert.deepEqual(calls[0].options.headers, { Authorization: 'Bearer searchapi-key' });
+            assert.equal(calls[0].options.redirect, 'error');
+            assert.match(result, /source="searchapi"/);
+            assert.ok(result.includes('1. **Rust**\n   A language\n   URL: https://www.rust-lang.org/'));
+            assert.ok(result.includes('2. **Release notes (example.com)**\n   Notes\n   URL: https://www.google.com/goto?url=abc'));
+            assert.doesNotMatch(result, /data:image|base64|searchapi-key/);
+        });
+    });
+});
+
+test('SearchApi treats both empty response shapes as no results', async () => {
+    await isolateEnv(async () => {
+        process.env.WEB_SEARCH_PROVIDER = 'searchapi';
+        process.env.SEARCHAPI_API_KEY = 'searchapi-key';
+        for (const body of [
+            { search_metadata: { status: 'Success' } },
+            { search_metadata: { status: 'Success' }, error: "Google didn't return any results." },
+        ]) {
+            await withFetch(async () => Response.json(body), async () => {
+                assert.match(await executeWebSearch('rust release'), /No search results found/);
+            });
+        }
+    });
+});
+
+test('SearchApi HTTP and network failures stay generic', async () => {
+    await isolateEnv(async () => {
+        process.env.WEB_SEARCH_PROVIDER = 'searchapi';
+        process.env.SEARCHAPI_API_KEY = 'searchapi-key';
+        for (const mock of [
+            async () => Response.json({ error: 'Invalid API key.' }, { status: 401 }),
+            async () => { throw new Error('searchapi-key'); },
+        ]) {
+            await withFetch(mock, async () => {
+                assert.equal(await executeWebSearch('rust release'), 'Error: Search request failed.');
+            });
+        }
+    });
+});

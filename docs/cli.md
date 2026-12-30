@@ -348,7 +348,7 @@ The CLI accepts three config formats:
 
 | Tool | Description | Requires |
 |------|-------------|----------|
-| `web_search` | Search the web via Serper API | `SERPER_API_KEY` |
+| `web_search` | Search the web via Serper (default), Keenable, or SearchApi | `SERPER_API_KEY`, or [another provider](https://github.com/CrewForm/crewform/blob/main/cli/README.md#web-search-configuration-and-privacy) |
 | `http_request` | Make HTTP GET/POST requests | — |
 | `read_file` | Read a file from a URL | — |
 | `grammar_check` | Check grammar and spelling | — |
@@ -361,7 +361,9 @@ Plus any tools discovered from connected MCP servers.
 |----------|---------|
 | `CREWFORM_API_KEY` | API key for platform commands (alternative to `crewform login`) |
 | `CREWFORM_API_URL` | Custom API URL for self-hosted instances |
-| `SERPER_API_KEY` | Required for `web_search` tool |
+| `SERPER_API_KEY` | Default provider for the `web_search` tool |
+| `WEB_SEARCH_PROVIDER` | Selects another `web_search` provider: `keenable` or `searchapi` |
+| `SEARCHAPI_API_KEY` | `web_search` with `WEB_SEARCH_PROVIDER=searchapi` |
 | `OPENAI_API_KEY` | OpenAI provider |
 | `ANTHROPIC_API_KEY` | Anthropic provider |
 | `GOOGLE_API_KEY` | Google Gemini provider |

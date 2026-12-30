@@ -232,6 +232,45 @@ async function executeKeenableSearch(query: string): Promise<string> {
     return boundUntrustedSearchBody('keenable', parts.join('\n\n'));
 }
 
+async function executeSearchApiSearch(query: string): Promise<string> {
+    const key = (process.env.SEARCHAPI_API_KEY ?? '').trim();
+    if (!key) {
+        return 'Error: WEB_SEARCH_PROVIDER=searchapi requires SEARCHAPI_API_KEY.';
+    }
+
+    const params = new URLSearchParams({ engine: 'google', q: query });
+    let response: Response;
+    try {
+        response = await fetch(`https://www.searchapi.io/api/v1/search?${params}`, {
+            headers: { Authorization: `Bearer ${key}` },
+            ...searchFetchInit(),
+        });
+    } catch {
+        return 'Error: Search request failed.';
+    }
+
+    if (!response.ok) {
+        return 'Error: Search request failed.';
+    }
+
+    const parsed = await readSearchResponse(response, 'searchapi');
+    if (!parsed.ok) return parsed.error;
+    const rows = (parsed.data.organic_results ?? []) as
+        { title?: string; link?: string; snippet?: string; domain?: string }[];
+    const results = rows.filter((r) => r.link);
+    if (results.length === 0) {
+        return boundUntrustedSearchBody('searchapi', 'No search results found.');
+    }
+
+    const parts = results.slice(0, 10).map((r, i) => {
+        // Google redirect links hide the destination, so name the site in the title.
+        const isRedirect = /^https?:\/\/(www\.)?google\.[a-z.]+\/goto\?/i.test(r.link!);
+        const site = isRedirect && r.domain ? ` (${r.domain})` : '';
+        return `${i + 1}. **${r.title ?? ''}${site}**\n   ${r.snippet ?? ''}\n   URL: ${r.link}`;
+    });
+    return boundUntrustedSearchBody('searchapi', parts.join('\n\n'));
+}
+
 async function executeSerperSearch(query: string, serperApiKey: string): Promise<string> {
     let response: Response;
     try {
@@ -309,6 +348,10 @@ async function runWebSearch(queryInput: unknown, serperApiKey?: string): Promise
 
     if (resolved.provider === 'keenable') {
         return executeKeenableSearch(query);
+    }
+
+    if (resolved.provider === 'searchapi') {
+        return executeSearchApiSearch(query);
     }
 
     if (!serperApiKey) {
